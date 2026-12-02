@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, reviews, runs, streaming
 from src.security import require
 
 
@@ -39,7 +39,7 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, streaming.router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +60,24 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/visitor-station-replays",
+        "streaming": {
+            "resource": "/api/streaming/shifts",
+            "description": "边收会话边派复看：独立正常样本校准，整班各站各段共用 alpha_shift 误派上限，"
+                           "越线按巡场名额派单；修复回执按实际修复时刻重启监测；晚到记录按发生时间补算，"
+                           "证据不足的待到场单撤下并收回执，已到场照占名额；原派单依据可回读。",
+            "routes": {
+                "create_shift": "POST /api/streaming/shifts",
+                "list_shifts": "GET /api/streaming/shifts",
+                "shift_detail": "GET /api/streaming/shifts/{shift_id}",
+                "events": "GET /api/streaming/shifts/{shift_id}/events",
+                "ingest_sessions": "POST /api/streaming/shifts/{shift_id}/sessions",
+                "submit_backfill": "POST /api/streaming/shifts/{shift_id}/backfills",
+                "confirm_backfill": "POST /api/streaming/shifts/{shift_id}/backfills/{batch_id}/confirm",
+                "arrival": "POST /api/streaming/orders/{order_id}/arrival",
+                "repair_receipt": "POST /api/streaming/orders/{order_id}/repair-receipt",
+                "dispatch_basis": "GET /api/streaming/orders/{order_id}/basis",
+            },
+        },
     }
 
 

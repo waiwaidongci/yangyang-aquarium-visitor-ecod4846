@@ -53,6 +53,37 @@ ECOD 的每列贡献来自经验左右尾概率的负对数及偏度方向修正
 
 `capacity` 计一次针对某站某时段的实地复演。每组异常会话先合并，优先检查重复出现多次的站点时段；每组按最常见的主异常通道决定第一项检查。可以核对容量 0 和 5、公用时段无重复任务，以及改为常量观测后作业失败。
 
+## 边收会话边派复看（整班流式调度）
+
+审批通过的尾部判分同时用于班次进行中的流式派单：`backend/src/domain/streaming.py` 是不依赖数据库的确定性状态机，服务层 `src/services/streaming.py` 以“班次行锁 + JSON 快照 + 只追加事件”把并发命令线性化，迁移 `backend/migrations/002_streaming.sql` 建立 `stream_shifts`、`stream_events`、`stream_orders`。
+
+**误派上限是整班共用的一个 `alpha_shift`（默认 0.05）**，覆盖六台站、每站多个修复段、以及每段反复查看的全部机会。越线阈值用**独立正常样本** `calibration_rows` 校准（与固定拟合样本 `reference_rows` 分开；打分仍调用获批的 `algorithm.contributions`，参考样本固定，单条分数不受其他流入行影响）。默认 `lane_spend` 调度把上限先分到 `站数 × max_segments_per_station` 条车道，车道内第 j 看分配 `alpha_j = (alpha_shift / 车道数) / (j(j+1))`，望远镜权重求和为 1，由并集界控制“整班误派任一正常站”的概率；`grid_bonferroni` 提供 `站 × 段 × max_looks_per_segment` 的固定网格 Bonferroni。校准方法可选 `quantile`（与获批管线同约定）或 `conformal`（有限样本顺序统计）。
+
+**派单与名额**：越线产生信号；同站同段的后续越线合并进同一单（主检查通道按既有 `decision/handoff.CHECKS` 投票）。`patrol_capacity`（巡场名额，0–500）内立即派单并发出派单回执；名额满时信号进优先队列（合并会话数多者、最高分者优先），撤单释放名额后自动补派。订单状态为 `dispatched`（待到场）→ `arrived`（已到场，名额锁定）→ `repaired`（修复回执确认）或 `withdrawn`（补算翻案撤下）。
+
+**时间与并发规则**：
+
+- 修复回执必须带实际修复时刻 `repaired_at`；确认后新段从该时刻开始监测（不是回执到达时刻），回执晚到时把旧段中 `occurred_at >= repaired_at` 的记录迁入新段并补评估。
+- 晚到会话通过 `POST .../backfills` 提交（必须带 `occurred_at`），`POST .../backfills/{id}/confirm` 确认后按 `(occurred_at, id)` 重放各段、用事件时间位置重算越线判定。
+- 补录确认与到场并发由服务层行锁串行化：**补录先确认且原触发在事件时间轴上不能复现越线**时，仍为 `dispatched` 的待到场单撤下、派单回执标记 `revoked`（收回执）并释放名额，之后到场返回 `409 order_withdrawn`；**已 `arrived` 的单只记录复核结论，不撤单、照占名额**。
+- 每张单保存不可变 `basis`（策略、α 调度、校准指纹与阈值信息、固定参考指纹、触发记录、合并证据、名额位置、SHA-256 摘要），`GET /api/streaming/orders/{id}/basis` 可回读原派单依据与完整事件轨迹。
+
+接口（读接口任意已登录角色；开班次/导入会话/补录为 analyst；到场与修复回执为 reviewer）：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/streaming/shifts` | 开班次，提交策略与 `reference_rows`/`calibration_rows` |
+| `GET /api/streaming/shifts` / `GET /api/streaming/shifts/{id}` | 班次列表 / 快照（段、单、队列、名额、预算） |
+| `GET /api/streaming/shifts/{id}/events` | 只追加事件日志 |
+| `POST /api/streaming/shifts/{id}/sessions` | 实时导入会话（支持 `Idempotency-Key`），即时评分与派单 |
+| `POST /api/streaming/shifts/{id}/backfills` | 提交晚到记录（按发生时间） |
+| `POST /api/streaming/shifts/{id}/backfills/{batch_id}/confirm` | 确认补录、事件时间补算、撤单/收回执/补派 |
+| `POST /api/streaming/orders/{id}/arrival`（或嵌套在班次路径下） | 巡场到场 |
+| `POST /api/streaming/orders/{id}/repair-receipt` | 修复回执（`repaired_at` 为实际修复时刻） |
+| `GET /api/streaming/orders/{id}/basis` | 回读原派单依据与事件轨迹 |
+
+纯领域与 HTTP 接线测试在 `backend/tests/`（`pytest` 即可，18 个用例覆盖全部交接条款与固定种子正常班次零误派）；另有 `test_streaming_db.py`，设置 `STREAMING_DB_URL=postgresql://...` 后运行真实 PostgreSQL 集成测试，否则自动跳过。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -69,8 +100,9 @@ ECOD 的每列贡献来自经验左右尾概率的负对数及偏度方向修正
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本。`domain/streaming.py` 是流式班次派单引擎（共享 α 预算、校准、段/名额/订单状态机、补算与依据快照），`domain/dispatch.py`、`domain/monitor.py` 为兼容导出门面。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；`routes/streaming.py`、`schemas/streaming.py`、`services/streaming.py`、`models/streaming.py` 与 `migrations/002_streaming.sql` 构成流式调度持久化与接口。
+- `backend/tests/` 为确定性规格测试与可选 PostgreSQL 集成测试；在 `backend/` 下执行 `pytest` 运行。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
